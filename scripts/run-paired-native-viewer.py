@@ -20,7 +20,13 @@ def main():
     parser.add_argument('--vnc-port', type=int, required=True)
     parser.add_argument('--subnet', required=True)
     parser.add_argument('--owner-port', type=int, default=55445)
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument('--dashboard-selection', action='store_true')
+    scenario.add_argument('--handoff-admission', action='store_true', help='Verify exact-task admission recovery and retain original unknown input')
+    scenario.add_argument('--matched-input', action='store_true', help='Measure direct and managed windows on the same connected native viewer')
     args = parser.parse_args()
+    if args.matched_input and args.dashboard_selection:
+        parser.error('--matched-input and --dashboard-selection select separate workflows')
     args.results = args.results.resolve()
     args.results.mkdir(mode=0o700, exist_ok=False)
     tests = args.remote_view_repo.resolve() / 'tests'
@@ -73,15 +79,30 @@ desktop_control = { adapter = "native_x11", fallback_to_xdotool = false }''')
                 'AGENT_BROWSER_SMOKE_OWNER_PORT': str(args.owner_port),
                 'AGENT_BROWSER_SMOKE_TIME_OBSERVER': str(tests / 'administrator_time_observation.py'),
             }
-            for mode in ('cdp', 'cdp_free'):
-                for transport in ('websocket', 'http'):
+            if not args.dashboard_selection:
+                env['AGENT_BROWSER_SMOKE_OPERATOR_DISPLAY'] = '1'
+            if args.matched_input:
+                env['AGENT_BROWSER_SMOKE_MATCHED_INPUT'] = '1'
+            if args.dashboard_selection:
+                env['AGENT_BROWSER_SMOKE_DASHBOARD_SELECTION'] = '1'
+            if args.handoff_admission:
+                env['AGENT_BROWSER_SMOKE_HANDOFF_ADMISSION'] = '1'
+            single_case = args.dashboard_selection or args.handoff_admission
+            failed_paint = []
+            for mode in (('cdp',) if single_case else ('cdp', 'cdp_free')):
+                for transport in (('websocket',) if single_case else ('websocket', 'http')):
                     label = f'{mode}-{transport}'
                     env['AGENT_BROWSER_SMOKE_CDP_FREE'] = '1' if mode == 'cdp_free' else '0'
                     env['AGENT_BROWSER_SMOKE_FORCE_HTTP'] = '1' if transport == 'http' else '0'
                     with (args.results / (label + '.log')).open('w') as output:
+                        command = ['node', 'scripts/smoke-mcp-workflow-handoff.js']
+                        if not args.dashboard_selection:
+                            # Give the operator browser its own authenticated X server so a
+                            # second process can observe the actual composited viewer pixel.
+                            command = ['--operator-display', *command]
                         supervisor = subprocess.Popen([
                             sys.executable, REPO / 'scripts/viewer-fixture-worker.py',
-                            str(os.getpid()), '300', 'node', 'scripts/smoke-mcp-workflow-handoff.js',
+                            str(os.getpid()), '300', *command,
                         ], cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=output, text=True)
                         try:
                             worker_pid, _ = supervisor.communicate()
@@ -94,8 +115,24 @@ desktop_control = { adapter = "native_x11", fallback_to_xdotool = false }''')
                     if status:
                         raise RuntimeError(f'{label} failed, see private log in {args.results}')
                     receipt = args.results / f'bound-outage-{mode}-{int(worker_pid)}.json'
-                    assert json.loads(receipt.read_text())['boundViewerOutage']['rootViewer']
+                    observations = json.loads(receipt.read_text())
+                    if args.dashboard_selection:
+                        assert observations['dashboardSelection']['status'] == 0
+                    elif args.handoff_admission:
+                        assert observations['handoffAdmission']['operatorSawOriginalPage']
+                        assert observations['handoffAdmission']['peerPreserved']
+                        assert observations['handoffAdmission']['originalEffectCount'] == 1
+                    elif args.matched_input and not observations['matchedViewerInput']['accepted']:
+                        failed_paint.append(label)
+                        print(f'{label} exceeded one second; timing rows retained', flush=True)
+                        continue
+                    elif args.matched_input:
+                        assert observations['matchedViewerInput']['rows']
+                    else:
+                        assert observations['boundViewerOutage']['rootViewer']
                     print(f'{label} passed', flush=True)
+            if failed_paint:
+                raise RuntimeError(f'Input-to-paint exceeded one second: {failed_paint}')
 
     args.adoption_roles = False
     fixture = PairedFixture(args)

@@ -6,7 +6,11 @@ allowed-tools: Bash(agent-browser:*)
 
 # Agent Browser
 
+For an uncertain browser action, inspect its original with `agent-browser --json mcp task-operation TASK REQUEST`. After background reconciliation checks the available evidence, **Outcome unknown** includes the action and its original time. Agent Browser stops checking that action and the browser remains usable. New owner evidence or an operator's `reconcile` request checks the original again. A new attempt requires a fresh instruction and a new request ID.
+
 Change operation, artifact, reconnect and lane budgets live: [capacity guide](references/cli-and-service.md#task-operation-capacity).
+
+Use `task_operation new_request_id` before a retriable dispatch, then reuse its ID. Settled originals have a seven-day default retry window. An expired ID sends no input. Only a fresh instruction warrants a fresh ID.
 
 For recovery, capacity and owner continuation, see [continuation](references/cli-and-service.md#continue-after-a-refusal).
 
@@ -19,6 +23,8 @@ For Native application-pool `remote_view_open`, use the top-level `openRequestId
 For public refusal occurrence IDs and no-launch task error-log readback, see [the CLI and service reference](references/cli-and-service.md#recover-a-public-refusal).
 
 Authelia supplies access; dashboard login, enrollment and roles are disabled.
+If a dashboard startup script fails to load during an upgrade, the page reloads once.
+If it still fails, use Reload dashboard to retry.
 
 For enrolled Im Receipts profiles, use Open browser for viewing. Take control is available in the Browsers profile details and when you choose an existing profile in the Open browser dialog.
 
@@ -44,6 +50,10 @@ For `remote_view_pool_provisioning_failed`, Remote View exhausted both desktop r
 
 If the open fails before creating a task, call `browser_command` with action `failure_log` and the returned `failure.occurrenceId` in `params.occurrenceId`. The matching record contains `details.providerCause` and `details.executableNextAction`.
 
+New disposable-profile handoffs expire after seven days by default. Include the returned
+handoff expiry when sharing the link. Durable-profile links default to perpetual validity.
+The Handoffs drawer lets the operator extend a link or keep it indefinitely.
+
 ## Handoff creator context
 
 A compatible Remote View gateway can open an administrator handoff directly on its verified desktop generation. Browser focus and usage registration are unnecessary for this redirect. Opening the desktop alone does not record first human use.
@@ -64,7 +74,7 @@ Writer custody survives executable unlink.
 
 For a named account and service, resolve the profile in the registry before opening a task. Use `agent-browser service profiles lookup --account-id '<account>' --target-service-id '<service-id>' --json`. Confirm the selected record contains both the requested account and service, then pass its registry ID to `browser_open` with `profileMode: "existing"`. Use `--search` for free-text hints. If a display-label search misses, retry with the structured fields before reporting the profile missing.
 
-Use `browser_open` with `{"serviceName":"my-app","agentName":"editor","taskName":"Edit draft","profile":"editorial","profileMode":"persistent","taskKey":"editing","url":"https://example.com"}`. Read `data.taskId`, `profileId`, `browserId`, `tabId`, `url`. Address actions with `taskId`. Reuse `taskKey` to preserve the page/edits without navigation; distinct keys separate tasks. `browser_close` ends only the addressed task.
+Use `browser_open` with `{"serviceName":"my-app","agentName":"editor","taskName":"Edit draft","profile":"editorial","profileMode":"persistent","taskKey":"editing","url":"https://example.com"}`. Read `data.taskId`, `profileId`, `browserId`, `tabId`, `url`. Address actions with `taskId`. Reuse `taskKey` to preserve the page/edits without navigation; distinct keys separate tasks. `browser_close` ends only the addressed task. After a reattached browser closes, the service retries exit observations for up to five seconds. If the result is uncertain, use the recovery action returned with the error.
 
 Use `task_briefing` to read the addressed tab's inactivity policy, deadline and current holds. Unattended Contacts Receipts tasks get the service idle window by default. An upload or unsaved work may need a longer finite window. Use the [tab lifetime control](references/cli-and-service.md#retained-handoff-recovery) and keep the original handoff link for resumption.
 
@@ -107,7 +117,7 @@ Page actions require `taskId`; retries keep the same task and request identity.
 
 ## Operator workspace
 
-Read [Workspace](references/cli-and-service.md#operator-workspace) for tabs, sharing and handoffs. Focus needs an owned tab; reviews are opt-in. Rail catches up once. Remote View owns view/auth. Terminal pool replay retains history.
+Read [Workspace](references/cli-and-service.md#operator-workspace) for tabs, sharing and handoffs. Focus needs an owned tab; reviews are opt-in. Rail catches up once. Remote View owns view/auth. Terminal pool replay retains history. Inspect diagnostic age, byte budgets and background reclamation with `agent-browser runtime history retention --json`.
 
 [Manual login](references/cli-and-service.md#manual-login) is CDP-free. For CDP, end the process with browser scope and actor/reason, then reopen that profile.
 

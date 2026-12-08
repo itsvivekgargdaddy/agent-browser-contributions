@@ -2373,6 +2373,10 @@ fn run_browser_worker(
                 reply,
             } => {
                 let mut command = command;
+                let focus_reads = (command["action"] == "view_focus"
+                    && command["operatorFocus"] == true
+                    && std::env::var_os("AGENT_BROWSER_DEBUG").is_some())
+                .then(super::browser_session_store::session_snapshot_read_count);
                 if let Err(error) = super::browser_host_policy::bind_command_task(
                     &mut command,
                     &session_id,
@@ -2381,8 +2385,11 @@ fn run_browser_worker(
                     let _ = reply.send(Err(error));
                     continue;
                 }
-                let result = super::browser_host_control::guarded(&browser.id, &command, || {
-                    match browsers.get_mut(&browser.id) {
+                let mut result = super::browser_host_control::guarded(
+                    &browser.id,
+                    &command,
+                    || {
+                        match browsers.get_mut(&browser.id) {
                     Some(state) => runtime.block_on(async {
                         if command["action"] == "view_focus" && command["operatorFocus"] == true {
                             // No marker clearing or target activation may precede
@@ -2452,7 +2459,13 @@ fn run_browser_worker(
                     }),
                     None => Err("browser_session_runtime_browser_missing".to_string()),
                 }
-                });
+                    },
+                );
+                if let (Some(before), Ok(response)) = (focus_reads, &mut result) {
+                    response["runtimeSnapshotReads"] =
+                        (super::browser_session_store::session_snapshot_read_count() - before)
+                            .into();
+                }
                 let _ = reply.send(result);
             }
             BrowserRuntimeCommand::IdleInventory { scope, reply } => {
@@ -3332,20 +3345,43 @@ async fn close_reattached_browser(
         .send_command_no_params("Browser.close", None)
         .await
         .err();
+    let original = manager.verified_local_download_source().ok().flatten();
     wait_for_recorded_process_exit(
+        original
+            .as_ref()
+            .filter(|source| source.pid == recorded_pid)
+            .map(|source| (source.pid, source.start_token.as_str())),
         || crate::process_identity::observe_process(recorded_pid),
         close_error,
     )
     .await
 }
 
+/// Browser.close has already been dispatched. Retry only the observation:
+/// Linux can lose /proc/PID/exe before the exiting process becomes a zombie.
 async fn wait_for_recorded_process_exit(
+    original: Option<(u32, &str)>,
     mut observe: impl FnMut() -> crate::process_identity::ProcessObservation,
     close_error: Option<String>,
 ) -> Result<(), String> {
+    use crate::process_identity::ProcessObservation;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while observed_process_presence(observe())? {
+    loop {
+        let observation = observe();
+        match &observation {
+            ProcessObservation::Missing => return Ok(()),
+            ProcessObservation::Observed(current) => {
+                if let (Some((pid, before)), Some(now)) = (original, &current.start_token) {
+                    if current.pid == pid && !before.is_empty() && !now.is_empty() && before != now
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            ProcessObservation::Failed { .. } => {}
+        }
         if Instant::now() >= deadline {
+            observed_process_presence(observation)?;
             return Err(match close_error {
                 Some(error) => {
                     format!("browser_session_close_exit_unproven:close_request_failed:{error}")
@@ -3355,7 +3391,6 @@ async fn wait_for_recorded_process_exit(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Ok(())
 }
 
 fn prove_browser_recovery_absence(
@@ -5374,7 +5409,12 @@ mod tests {
         assert_eq!(
             runtime
                 .block_on(wait_for_recorded_process_exit(
-                    || unavailable.next().expect("stop after failed observation"),
+                    None,
+                    || unavailable
+                        .next()
+                        .unwrap_or_else(|| ProcessObservation::Failed {
+                            reason: "persistent census failure".into()
+                        }),
                     None,
                 ))
                 .unwrap_err(),
@@ -5383,10 +5423,63 @@ mod tests {
         let mut exited = [observed, ProcessObservation::Missing].into_iter();
         runtime
             .block_on(wait_for_recorded_process_exit(
+                None,
                 || exited.next().expect("stop after positive absence"),
                 Some("lost close reply".into()),
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn browser_close_wait_recovers_when_the_process_exits_between_identity_reads() {
+        use crate::process_identity::ProcessObservation;
+        let mut readback = [
+            ProcessObservation::Failed {
+                reason: "linux_proc_exe_read_failed: No such file or directory (os error 2)".into(),
+            },
+            ProcessObservation::Missing,
+        ]
+        .into_iter();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(wait_for_recorded_process_exit(
+                None,
+                || readback.next().expect("stop after positive absence"),
+                None,
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_close_wait_distinguishes_reused_pid_from_incomplete_identity() {
+        use crate::process_identity::{ObservedProcessIdentity, ProcessObservation};
+        let mut reads = [
+            (42, None),
+            (42, Some("original")),
+            (43, Some("other")),
+            (42, Some("")),
+            (42, Some("replacement")),
+        ]
+        .into_iter();
+        wait_for_recorded_process_exit(
+            Some((42, "original")),
+            || {
+                let (pid, token) = reads.next().expect("stop after proving original exited");
+                ProcessObservation::Observed(ObservedProcessIdentity {
+                    pid,
+                    start_token: token.map(str::to_owned),
+                    executable_path: None,
+                    browser_family: None,
+                    command_line: None,
+                })
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(reads.next().is_none());
     }
 
     #[test]

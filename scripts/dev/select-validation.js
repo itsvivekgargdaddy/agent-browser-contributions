@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 
-import { classifyValidationSelection, isAuthCompositionSurface } from '../lib/validation-selection.js';
+import { classifyValidationSelection, isAuthCompositionSurface, isViewerInputPresentationSurface } from '../lib/validation-selection.js';
 
 const args = process.argv.slice(2);
 const baseArgIndex = args.findIndex((arg) => arg === '--base');
@@ -229,6 +229,10 @@ function selectRecommendations(files, base) {
     add('pnpm test:p47-viewer-client-separation', 'viewer-client ownership or manifest discovery fixture changed');
   }
 
+  if (files.some(isViewerInputPresentationSurface)) {
+    add('pnpm exec node --test scripts/test-viewer-input-presentation.mjs',
+      'paired viewer measurement or its display witness changed');
+  }
   if (files.some(file => [
     'scripts/run-paired-native-viewer.py',
     'scripts/smoke-bound-viewer-outage.js',
@@ -383,7 +387,18 @@ function selectRecommendations(files, base) {
     if (files.some((file) => file === 'packages/dashboard/src/components/service-panel.tsx' || file === 'packages/dashboard/src/app/page.tsx')) {
       add('pnpm test:dashboard-inspector-actions', 'dashboard service inspector action wiring changed');
     }
+    if (files.includes('scripts/test-compact-native-workspace.cjs')) {
+      add('pnpm test:compact-native-workspace', 'compact dashboard workspace fixture changed');
+    }
     add('pnpm build:dashboard', 'dashboard package or dashboard UI changed');
+    if (files.some(file => [
+      'packages/dashboard/scripts/install-bootstrap-recovery.mjs',
+      'packages/dashboard/scripts/test-bootstrap-recovery.mjs',
+      'packages/dashboard/src/components/workspace-auth-gate.tsx',
+      'packages/dashboard/package.json',
+    ].includes(file))) {
+      add('pnpm test:dashboard-bootstrap-recovery', 'verify startup script recovery against the built workspace pages');
+    }
     add(
       'pnpm publish:local-dashboard -- --expect-marker <changed-ui-marker>',
       'operator-visible dashboard QA must rebuild the embedded binary, restart the user dashboard service, and prove port 4848 serves the change',
