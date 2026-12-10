@@ -333,6 +333,65 @@ where
 }
 
 impl LockedServiceStateRepository<JsonServiceStateStore> {
+    /// Managed native focus gets browser and tab identity from the session
+    /// owner. Its only Service State dependency is current profile policy.
+    /// Full reads handle legacy policy migration, pending transaction recovery,
+    /// and controller routes whose authority also depends on viewer leases.
+    pub(crate) fn load_operator_focus_context(
+        &self,
+        command: &serde_json::Value,
+    ) -> Result<ServiceState, String> {
+        if command["operatorFocus"] != true
+            || !command["browserId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("browser:"))
+            || command.get("routeId").is_some()
+        {
+            return self.load_snapshot();
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ProfileContext {
+            #[serde(default)]
+            schema_version: String,
+            #[serde(default)]
+            profile_lease_schema_version: String,
+            #[serde(default)]
+            profiles: BTreeMap<String, super::service_model::BrowserProfile>,
+        }
+        let path = &self.store.path;
+        let guard = acquire_service_state_file_lock_until(
+            path,
+            ServiceStateFileLockMode::Shared,
+            Instant::now() + self.lock_timeout,
+            "operator_focus",
+        )?;
+        if self.store.recovery_required() {
+            drop(guard);
+            return self.load_snapshot();
+        }
+        let context = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ProfileContext>(&bytes).ok())
+            .filter(|context| {
+                context.schema_version == agent_browser_service_model::SERVICE_STATE_SCHEMA_VERSION
+                    && context.profile_lease_schema_version
+                        == agent_browser_service_model::PROFILE_LEASE_SCHEMA_VERSION
+                    && context
+                        .profiles
+                        .values()
+                        .all(|profile| profile.access_policy.is_some())
+            });
+        drop(guard);
+        if let Some(context) = context {
+            return Ok(ServiceState {
+                profiles: context.profiles,
+                ..Default::default()
+            });
+        }
+        self.load_snapshot()
+    }
+
     pub fn default_json() -> Result<Self, String> {
         let mut repository = Self::new(JsonServiceStateStore::new(default_service_state_path()?));
         let override_ms = SERVICE_STATE_COMMAND_LOCK_TIMEOUT_OVERRIDES
@@ -719,24 +778,29 @@ where
             .state_path()
             .ok_or("service_state_effect_guard_requires_durable_path")?;
         let deadline = Instant::now() + self.lock_timeout.max(Duration::from_millis(1));
-        let mut effect_fence = acquire_service_state_file_lock_until(
-            &service_state_retirement_fence_path(path),
-            ServiceStateFileLockMode::Exclusive,
-            deadline,
-            "retirement_effect",
-        )?;
+        use super::browser_session_reaper::timing::measure;
+        let mut effect_fence = measure("retirementFenceWait", || {
+            acquire_service_state_file_lock_until(
+                &service_state_retirement_fence_path(path),
+                ServiceStateFileLockMode::Exclusive,
+                deadline,
+                "retirement_effect",
+            )
+        })?;
         loop {
             if Instant::now() >= deadline {
                 return Err("service_state_lock_timeout: retirement snapshot recovery; recovery_command=agent-browser service jobs --json; recovery_action=inspect_before_retry".into());
             }
-            let guard = acquire_service_state_file_lock_until(
-                path,
-                ServiceStateFileLockMode::Shared,
-                deadline,
-                "retirement_effect_snapshot",
-            )?;
+            let guard = measure("retirementStateLockWait", || {
+                acquire_service_state_file_lock_until(
+                    path,
+                    ServiceStateFileLockMode::Shared,
+                    deadline,
+                    "retirement_effect_snapshot",
+                )
+            })?;
             if !self.store.recovery_required() {
-                let state = self.store.load_without_recovery()?;
+                let state = measure("retirementStateLoad", || self.store.load_without_recovery())?;
                 effect_fence.set_state_summary(&state, None);
                 effect_fence.set_phase("retirement_effect");
                 return Ok(ServiceStateEffectSnapshot {
@@ -2571,6 +2635,36 @@ mod tests {
                 },
             );
         registry
+    }
+
+    #[test]
+    fn managed_native_focus_retains_current_profile_policy_without_loading_jobs() {
+        let path = unique_state_path("native-focus-policy");
+        let repo = LockedServiceStateRepository::new(JsonServiceStateStore::new(&path));
+        let state = production_scale_state();
+        repo.store.save(&state).unwrap();
+        let command = serde_json::json!({"action":"view_focus","operatorFocus":true,"browserId":"browser:owned"});
+        let current = repo.load_snapshot().unwrap();
+        let selected = repo.load_operator_focus_context(&command).unwrap();
+        for (id, profile) in &current.profiles {
+            assert_eq!(selected.profiles[id].access_policy, profile.access_policy);
+        }
+        assert!(!current.jobs.is_empty());
+        assert!(selected.jobs.is_empty());
+        // Legacy policy derives from session ownership. An unversioned source
+        // must follow the canonical migration before authorization.
+        fs::write(
+            &path,
+            serde_json::json!({"profiles":{"legacy":{"id":"legacy"}}}).to_string(),
+        )
+        .unwrap();
+        let legacy = repo.load_operator_focus_context(&command).unwrap();
+        assert!(legacy.profiles["legacy"].access_policy.is_some());
+        assert_eq!(
+            legacy.profiles["legacy"].access_policy,
+            repo.load_snapshot().unwrap().profiles["legacy"].access_policy
+        );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

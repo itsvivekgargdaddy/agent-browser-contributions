@@ -1064,7 +1064,9 @@ export interface ServiceManagedHandoff {
   browserId: string | null;
   createdAtMs: number | null;
   expiresAtMs: number | null;
-  linkState: 'active' | 'expired';
+  expired?: boolean | null;
+  retentionTime?: { origin: { schemaVersion: string; epoch: string; earliestUtcMs: number; latestUtcMs: number }; lifetimeMs: number } | null;
+  linkState: 'active' | 'expired' | 'time_unqualified';
   targetState: 'reported' | 'expired' | 'ended';
   taskMetadata: Record<string, unknown> | null;
   tabLifetime: Record<string, unknown> | null;
@@ -1100,6 +1102,8 @@ export interface ServiceManagedWorkspace {
   observationAgeMs?: number;
   /** Absent on older owners; empty means no retained links. */
   handoffs?: Record<string, ServiceManagedHandoff>;
+  /** Live page targets in owned browsers without a managed task record. */
+  observedTabs?: Record<string, { id: string; browserId: string; targetId: string; title: string | null; url: string | null }>;
   browsers: Record<string, {
     id: string; profileId: string; pid: number;
     desktop: { desktop_id: string; generation: number; friendly_route_label: string } | null;
