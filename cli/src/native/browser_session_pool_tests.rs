@@ -573,6 +573,7 @@ struct Provider {
     operations: Vec<&'static str>,
     lose_reply: bool,
     failed_reservation: bool,
+    physical_capacity_exhausted: bool,
     view_requests: Vec<String>,
     lose_view_reply: bool,
     competing_view_publication: bool,
@@ -581,6 +582,7 @@ struct Provider {
     terminal_view_key: Option<String>,
     all_views_terminal: bool,
     unavailable_assignment: Option<String>,
+    overdue_observations: usize,
     denied_assignment: Option<String>,
     empty_desktop: Option<String>,
     occupied_desktops: std::collections::BTreeSet<String>,
@@ -986,6 +988,12 @@ impl RemoteViewApplicationTransport for PoolTransport {
                 assert_eq!(pending.len(), 1);
                 assert_eq!(pending[0].envelope, *envelope);
                 provider.operations.push("acquire");
+                if provider.physical_capacity_exhausted {
+                    return Err(RemoteViewApplicationTransportError::OwnerFailure {
+                        status: 400,
+                        cause: "capacity_exhausted",
+                    });
+                }
                 if provider.failed_reservation {
                     return Err(RemoteViewApplicationTransportError::OwnerFailure {
                         status: 400,
@@ -1021,6 +1029,13 @@ impl RemoteViewApplicationTransport for PoolTransport {
                 expected_generation,
             } => {
                 provider.operations.push("observe_assignment");
+                if provider.overdue_observations > 0 {
+                    provider.overdue_observations -= 1;
+                    return Err(RemoteViewApplicationTransportError::OwnerFailure {
+                        status: 400,
+                        cause: "verification_overdue",
+                    });
+                }
                 if provider.denied_assignment.as_ref() == Some(assignment_id) {
                     return Err(RemoteViewApplicationTransportError::OwnerAccessDenied);
                 }
@@ -1364,6 +1379,37 @@ fn host_with_persistence<P: BrowserSessionPersistence>(
         },
     )
     .unwrap()
+}
+
+#[test]
+fn operator_focus_activity_does_not_reload_session_history() {
+    let fixture = Fixture::new();
+    let provider = Rc::new(RefCell::new(Provider::default()));
+    let mut consumer = host(&fixture, provider, Rc::new(Cell::new(0)));
+    let opened = consumer
+        .open(OpenBrowserSession::exact_profile("Alice", "profile-a", 100))
+        .unwrap();
+    consumer
+        .tab_for_navigation(&opened.session_id, 101)
+        .unwrap();
+    let tab_id = consumer.state().sessions[&opened.session_id]
+        .current_tab_id
+        .as_ref()
+        .unwrap();
+    let target = consumer.state().tabs[tab_id].target_id.clone();
+    let reads = super::super::browser_session_store::session_snapshot_read_count();
+    let result = consumer
+        .execute_operator_focus(&serde_json::json!({
+            "action":"view_focus", "operatorFocus":true, "focusTiming":true,
+            "browserId":opened.browser_id, "sessionName":"Alice", "targetId":target
+        }))
+        .unwrap();
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(
+        super::super::browser_session_store::session_snapshot_read_count(),
+        reads,
+        "activity only changes its receipt"
+    );
 }
 
 #[test]
@@ -1775,6 +1821,69 @@ fn pool_request_advances_after_exact_completed_retirement_and_preserves_history(
     assert!(
         matches!(restarted.claim(&envelope).unwrap(), RemoteViewApplicationMutationClaim::Existing(record) if record.outcome.is_some())
     );
+}
+
+#[test]
+fn pool_uses_observed_desktop_when_physical_growth_is_exhausted() {
+    let fixture = Fixture::new();
+    let provider = Rc::new(RefCell::new(Provider {
+        pool_maximum: Some(3),
+        physical_capacity_exhausted: true,
+        ..Provider::default()
+    }));
+    let mut adapter = adapter(&fixture, provider.clone());
+    let mut store = fixture.store(false);
+    let pool = RemoteViewSessionPool {
+        name: "main".into(),
+        desired_desktops: 1,
+    };
+    let error = prepare_remote_view_session_pool(&mut adapter, &mut store, &pool)
+        .err()
+        .unwrap();
+    assert!(
+        error.starts_with("remote_view_pool_capacity_exhausted"),
+        "{error}"
+    );
+    assert!(store
+        .pending_pool_acquisitions("agent-browser", "main")
+        .unwrap()
+        .is_empty());
+
+    provider.borrow_mut().physical_capacity_exhausted = false;
+    let first = prepare_remote_view_session_pool(&mut adapter, &mut store, &pool).unwrap();
+    let desktop = first.desktops[0].desktop.desktop_id.clone();
+    provider
+        .borrow_mut()
+        .occupied_desktops
+        .insert(desktop.clone());
+    provider.borrow_mut().physical_capacity_exhausted = true;
+    let reused = prepare_remote_view_session_pool(&mut adapter, &mut store, &pool).unwrap();
+    assert_eq!(reused.desktops.len(), 1);
+    assert_eq!(reused.desktops[0].desktop.desktop_id, desktop);
+    assert_eq!(provider.borrow().acquisitions.len(), 1);
+    assert!(store
+        .pending_pool_acquisitions("agent-browser", "main")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn cold_open_waits_for_first_observation_without_acquiring_a_second_desktop() {
+    let fixture = Fixture::new();
+    let provider = Rc::new(RefCell::new(Provider {
+        pool_maximum: Some(1),
+        overdue_observations: 2,
+        ..Provider::default()
+    }));
+    let mut adapter = adapter(&fixture, provider.clone());
+    let mut store = fixture.store(false);
+    let pool = RemoteViewSessionPool {
+        name: "main".into(),
+        desired_desktops: 1,
+    };
+    let ready = prepare_remote_view_session_pool(&mut adapter, &mut store, &pool).unwrap();
+    assert_eq!(ready.desktops.len(), 1);
+    assert_eq!(provider.borrow().acquisitions.len(), 1);
 }
 
 #[test]
@@ -6569,11 +6678,41 @@ fn native_use_owner_reconciles_registration_restart_generation_and_publication_c
         1,
         "lost reply must replay the exact registration"
     );
+    provider.borrow_mut().operations.clear();
+    // A pending-use query reads its retained assignment. Unrelated
+    // retirement history may be unavailable while the operator uses the link.
+    let db = rusqlite::Connection::open(fixture.root.join("runtime.sqlite3")).unwrap();
+    db.execute_batch("CREATE TEMP TABLE original_retirement AS SELECT * FROM state_documents WHERE kind='browser_idle_retirement_custody'").unwrap();
+    db.execute("INSERT INTO state_documents(kind,schema_version,json) VALUES ('browser_idle_retirement_custody','synthetic','{}') ON CONFLICT(kind) DO UPDATE SET schema_version='synthetic'", []).unwrap();
+    let repeated = prepare(&mut consumer, 112);
+    assert_eq!(repeated["success"], true, "{repeated}");
+
     assert_eq!(
-        observe(&mut consumer, 112)["data"]["status"],
-        "native_use_pending"
+        provider
+            .borrow()
+            .operations
+            .iter()
+            .filter(|op| **op == "observe_assignment")
+            .count(),
+        1,
+        "a warm handoff rechecks the assignment after the provider validates the observation"
     );
+    let pending = observe(&mut consumer, 112);
+    assert_eq!(pending["data"]["status"], "native_use_pending", "{pending}");
+    db.execute_batch("DELETE FROM state_documents WHERE kind='browser_idle_retirement_custody'; INSERT INTO state_documents SELECT * FROM original_retirement").unwrap();
     assert!(consumer.state().pending_human_tabs.contains_key(tab));
+    provider.borrow_mut().operations.clear();
+    consumer.reap(112).unwrap();
+    assert_eq!(
+        provider
+            .borrow()
+            .operations
+            .iter()
+            .filter(|op| **op == "observe_native_handoff_use")
+            .count(),
+        1,
+        "a pending handoff needs only one provider observation per maintenance pass"
+    );
     // Producer retention can remove the context entirely. The owner must
     // recreate only that short context, preserving the exact task and hold.
     let link_before_missing = consumer.state().remote_view_tab_handoffs[id].clone();

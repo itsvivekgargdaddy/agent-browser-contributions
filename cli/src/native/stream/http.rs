@@ -2039,11 +2039,8 @@ where
     F: FnOnce(String, Value) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    if query_params(query)
-        .iter()
-        .any(|(key, value)| key == "projection" && value == "workspace")
-    {
-        return workspace_status_response()
+    if let Some(rail_only) = workspace_projection_query(query) {
+        return workspace_status_response(rail_only)
             .await
             .map(|response| response.to_string());
     }
@@ -2054,10 +2051,24 @@ where
     .await
 }
 
+/// Both the legacy full workspace and the live-only rail bypass diagnostic relay.
+pub(super) fn workspace_projection_query(query: Option<&str>) -> Option<bool> {
+    query_params(query).into_iter().find_map(|(key, value)| {
+        if key != "projection" {
+            return None;
+        }
+        match value.as_str() {
+            "rail" => Some(true),
+            "workspace" => Some(false),
+            _ => None,
+        }
+    })
+}
+
 /// Read the owner workspace directly for both HTTP listeners. Inventory must
 /// not enter diagnostic transport discovery or a full Service CLI fallback.
-pub(super) async fn workspace_status_response() -> Result<Value, String> {
-    let browser_runtime = crate::native::browser_session_store::BrowserSessionSqliteStore::default_observed_workspace_status().await?;
+pub(super) async fn workspace_status_response(rail_only: bool) -> Result<Value, String> {
+    let browser_runtime = crate::native::browser_session_store::BrowserSessionSqliteStore::default_observed_workspace_status(rail_only).await?;
     Ok(json!({"success": true, "data": {"browserRuntime": browser_runtime}}))
 }
 
@@ -2545,6 +2556,9 @@ fn service_request_command_with_state_and_authority(
         )
     })?;
     let mut command = normalized.command;
+    if let Some(object) = command.as_object_mut() {
+        object.remove("dashboardSignerStagesMs");
+    }
     command["id"] = json!(request_id);
     apply_service_request_attribution(&mut command, &normalized.attribution);
     if action_hint == "workspace_profile_library" {
@@ -2614,7 +2628,7 @@ fn service_request_command_with_state_and_authority(
             focus_command["action"] = json!("view_focus");
             command["operatorFocus"] = json!(true);
         }
-        let proof = authenticated_dashboard_user
+        let (proof, timing) = authenticated_dashboard_user
             .zip(service_state)
             .ok_or_else(|| {
                 "operator_focus_authority_required: authenticated dashboard required".to_string()
@@ -2634,6 +2648,9 @@ fn service_request_command_with_state_and_authority(
                     ),
                 )
             })?;
+        if let Some(timing) = timing {
+            command["dashboardSignerStagesMs"] = timing;
+        }
         command["operatorFocusProofToken"] = json!(proof);
         // Retain the authenticated actor for diagnosis, separately from the
         // caller's service/agent/task labels and without retaining the token.
@@ -5092,17 +5109,18 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_status_does_not_wait_for_service_reconciliation() {
-        let response = service_status_http_with_relay(
-            "workspace-test",
-            Some("projection=workspace"),
-            |_, _| async { panic!("live inventory entered the diagnostic service pipeline") },
-        )
-        .await
-        .unwrap();
-        let response: Value = serde_json::from_str(&response).unwrap();
-        assert_eq!(response["success"], true);
-        assert!(response["data"]["browserRuntime"]["schemaVersion"].is_string());
-        assert!(response["data"].get("runtimeLifecycle").is_none());
+        for query in ["projection=workspace", "projection=rail"] {
+            let response =
+                service_status_http_with_relay("workspace-test", Some(query), |_, _| async {
+                    panic!("live inventory entered the diagnostic service pipeline")
+                })
+                .await
+                .unwrap();
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["success"], true);
+            assert!(response["data"]["browserRuntime"]["schemaVersion"].is_string());
+            assert!(response["data"].get("runtimeLifecycle").is_none());
+        }
     }
 
     #[tokio::test]
@@ -6342,6 +6360,8 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
             return;
         }
+        use crate::connection::stable_time::{fixture_stamp, Fixture};
+        let _issued_time = Fixture::set(Ok(fixture_stamp(1_000_000)));
         // Real owner verification supplies an operator absent from the local store.
         let ingress = dashboard_auth::test_ingress::TestIngress::start();
         let identity = dashboard_auth::require_authenticated(
@@ -6367,7 +6387,7 @@ mod tests {
         let body = json!({"action":"view_focus","serviceName":"caller-label","agentName":"caller-agent","taskName":"focus",
             "browserId":"browser-a","sessionName":"session-a",
             "params":{"operatorFocus":true,"targetId":"target-a","routeId":"route-a","controllerLeaseId":"controller-a",
-            "operatorFocusProofToken":"caller-forged"}}).to_string();
+            "operatorFocusProofToken":"caller-forged","focusTiming":true,"dashboardSignerStagesMs":{"forged":true}}}).to_string();
         let command = service_request_command_with_dashboard_generation(
             &body,
             Some(&state),
@@ -6377,6 +6397,15 @@ mod tests {
         )
         .unwrap();
         assert_ne!(command["operatorFocusProofToken"], "caller-forged");
+        assert!(command["dashboardSignerStagesMs"]["currentBinding"].is_u64());
+        assert!(command["dashboardSignerStagesMs"].get("forged").is_none());
+        {
+            let _expired_time = Fixture::set(Ok(fixture_stamp(1_031_000)));
+            assert_eq!(
+                dashboard_auth::verify_operator_focus(&state, &command).unwrap_err(),
+                "operator_focus_authority_unproven: signed focus request expired"
+            );
+        }
         dashboard_auth::verify_operator_focus(&state, &command).unwrap();
         assert_eq!(serde_json::to_value(&state).unwrap(), original);
         // The controller proof admits human focus without borrowing the

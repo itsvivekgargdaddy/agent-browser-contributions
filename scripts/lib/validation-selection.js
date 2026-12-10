@@ -67,10 +67,25 @@ function normalizeFiles(files) {
   return [...new Set(files.map((file) => file.trim()))].sort();
 }
 
+export const railRegressionChecks = new Map([
+  ['scripts/test-native-task-selection.cjs', 'test:native-task-selection'],
+  ['scripts/test-native-tab-continuity.cjs', 'test:native-task-selection'],
+  ['scripts/fixtures/native-task-selection.tsx', 'test:native-task-selection'],
+  ['scripts/fixtures/compact-native-workspace.tsx', 'test:compact-native-workspace'],
+  ['scripts/fixtures/subsystem-health.tsx', 'test:dashboard-subsystem-health'],
+  ['scripts/test-dashboard-subsystem-health.cjs', 'test:dashboard-subsystem-health'],
+  ['scripts/test-dashboard-managed-workspace.ts', 'test:dashboard-managed-workspace'],
+  ['scripts/test-native-browser-windows.cjs', 'test:native-browser-windows'],
+  ['scripts/fixtures/native-browser-windows.tsx', 'test:native-browser-windows'],
+  ['scripts/test-native-rail.ts', 'test:native-rail'],
+  ['scripts/test-dashboard-workspace-startup.cjs', 'test:dashboard-workspace-startup'],
+  ['scripts/fixtures/workspace-startup.tsx', 'test:dashboard-workspace-startup'],
+]);
+
 function surfacesFor(file) {
   const surfaces = [];
   if (isDocsOrGovernance(file)) surfaces.push('docs');
-  if (file.startsWith('packages/dashboard/') || ['scripts/test-compact-native-workspace.cjs', 'scripts/test-dashboard-failure-observation.js', 'scripts/test-dashboard-read-coordinator.ts', 'scripts/test-dashboard-view-streams.js', 'scripts/test-dashboard-guacamole-connection-sharing.ts', 'scripts/test-dashboard-launcher-eligibility.js', 'scripts/test-dashboard-service-trace.js', 'scripts/test-dashboard-superuser-operator-agent.js', 'scripts/test-dashboard-workspace-nodes.js', 'scripts/test-dashboard-workspace-navigator.js', 'scripts/test-dashboard-profile-allocation.js', 'scripts/test-native-window-inventory.ts'].includes(file)) surfaces.push('dashboard');
+  if (railRegressionChecks.has(file) || file.startsWith('packages/dashboard/') || ['scripts/test-compact-native-workspace.cjs', 'scripts/test-dashboard-failure-observation.js', 'scripts/test-dashboard-read-coordinator.ts', 'scripts/test-dashboard-view-streams.js', 'scripts/test-dashboard-guacamole-connection-sharing.ts', 'scripts/test-dashboard-launcher-eligibility.js', 'scripts/test-dashboard-service-trace.js', 'scripts/test-dashboard-superuser-operator-agent.js', 'scripts/test-dashboard-workspace-nodes.js', 'scripts/test-dashboard-workspace-navigator.js', 'scripts/test-dashboard-profile-allocation.js', 'scripts/test-native-window-inventory.ts'].includes(file)) surfaces.push('dashboard');
   if (isServiceClient(file) || isAuthCompositionSurface(file) || /^scripts\/test-login-(?:progress|discovery|recovery|verification|continuation|workflow)\.mjs$/.test(file)) surfaces.push('service-client');
   if (isRepositoryTooling(file)) surfaces.push('repository-tooling');
   if (isWorkstationOrRelease(file)) surfaces.push('workstation');
@@ -112,6 +127,8 @@ function isServiceClient(file) {
   if (['scripts/test-native-image-challenge.js', 'scripts/test-task-briefing-client.js', 'scripts/test-teaching-draft.js', 'scripts/test-teaching-evidence.js', 'scripts/test-teaching-review.js', 'scripts/test-workspace-siteguides.mjs'].includes(file)) return true;
   if ([
     'scripts/lib/p47-viewer-client.js',
+    'scripts/lib/p237_managed_operator_fixture.py',
+    'scripts/test-p237-compact-live.cjs',
     'scripts/lib/p237_native_provider_fixture.py',
     'scripts/lib/p237_runtime_host_fixture.py',
     'scripts/lib/p571_human_handoff_fixture.py',
@@ -134,6 +151,7 @@ function isServiceClient(file) {
   return file.startsWith('packages/client/') || file.startsWith('examples/service-client/') || file.startsWith('scripts/generate-service-') || file.startsWith('scripts/test-service-') || file.startsWith('docs/dev/contracts/') || file === 'cli/src/native/service_contracts.rs' || file === 'cli/src/native/service_request.rs' || file === 'cli/src/native/service_model.rs' || file.startsWith('cli/src/native/mcp');
 }
 function isRepositoryTooling(file) {
+  if (['scripts/lib/development-runtime.js', 'scripts/test-development-runtime.js'].includes(file)) return true;
   if (['scripts/postinstall.js', 'scripts/test-route-confusion-gates.js',
     'scripts/ci/rust-tests.sh', 'scripts/test-cargo-safe-capacity.js'].includes(file)) return true;
   if (file === 'scripts/measure-command-latency.mjs') return true;

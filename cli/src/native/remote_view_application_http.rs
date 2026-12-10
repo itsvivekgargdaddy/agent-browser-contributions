@@ -555,24 +555,32 @@ impl RemoteViewApplicationTransport for RemoteViewApplicationHttp {
                         return Err(Error::ViewGrantTerminal);
                     }
                     if status == reqwest::StatusCode::BAD_REQUEST
-                        && envelope_operation == "acquire"
-                        && value.get("schema_version").and_then(Value::as_u64) == Some(1)
-                        && value.get("retryable").and_then(Value::as_bool) == Some(false)
+                        && envelope_operation == "observe_assignment"
+                        && value["schema_version"].as_u64() == Some(1)
+                        && value["code"] == "verification_overdue"
+                        && value["retryable"] == true
                     {
-                        match value.get("code").and_then(Value::as_str) {
-                            Some("desktop_unavailable") => {
-                                return Err(Error::OwnerFailure {
-                                    status: 400,
-                                    cause: "desktop_unavailable",
-                                })
+                        return Err(Error::OwnerFailure {
+                            status: 400,
+                            cause: "verification_overdue",
+                        });
+                    }
+                    if status == reqwest::StatusCode::BAD_REQUEST
+                        && envelope_operation == "acquire"
+                        && value["schema_version"].as_u64() == Some(1)
+                    {
+                        let cause = match (value["code"].as_str(), value["retryable"].as_bool()) {
+                            (Some("capacity_exhausted"), Some(true)) => Some("capacity_exhausted"),
+                            (Some("desktop_unavailable"), Some(false)) => {
+                                Some("desktop_unavailable")
                             }
-                            Some("desktop_provisioning_failed") => {
-                                return Err(Error::OwnerFailure {
-                                    status: 400,
-                                    cause: "desktop_provisioning_failed",
-                                })
+                            (Some("desktop_provisioning_failed"), Some(false)) => {
+                                Some("desktop_provisioning_failed")
                             }
-                            _ => {}
+                            _ => None,
+                        };
+                        if let Some(cause) = cause {
+                            return Err(Error::OwnerFailure { status: 400, cause });
                         }
                     }
                     if status != reqwest::StatusCode::OK {
@@ -860,6 +868,37 @@ mod tests {
     }
 
     #[test]
+    fn assignment_observation_preserves_retryable_verification_delay() {
+        let guard =
+            crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE"]);
+        guard.remove("AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert!(read_request(&mut socket).contains("observe_assignment"));
+            let body = r#"{"schema_version":1,"code":"verification_overdue","retryable":true}"#;
+            write!(socket, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut http = RemoteViewApplicationHttp::new(&origin, Duration::from_secs(2)).unwrap();
+        let envelope = RemoteViewApplicationEnvelope {
+            application: "agent-browser".into(),
+            request: RemoteViewApplicationRequest::ObserveAssignment {
+                assignment_id: "assigned".into(),
+                expected_generation: 1,
+            },
+        };
+        assert_eq!(
+            http.request(&envelope).unwrap_err(),
+            Error::OwnerFailure {
+                status: 400,
+                cause: "verification_overdue"
+            }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn acquire_preserves_explicit_desktop_unavailability_and_unknown_replies() {
         let guard =
             crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_REMOTE_VIEW_CONTROL_TOKEN_FILE"]);
@@ -877,6 +916,13 @@ mod tests {
                 Error::OwnerFailure {
                     status: 400,
                     cause: "desktop_provisioning_failed",
+                },
+            ),
+            (
+                r#"{"schema_version":1,"code":"capacity_exhausted","retryable":true,"message":"no desktop capacity is available"}"#,
+                Error::OwnerFailure {
+                    status: 400,
+                    cause: "capacity_exhausted",
                 },
             ),
             (r#"{"code":"unreviewed"}"#, Error::OutcomeUnknown),

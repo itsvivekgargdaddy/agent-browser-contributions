@@ -4,6 +4,7 @@ import {reportDashboardComponentFailure} from "@/lib/failure-observation";
 
 
 import { managedWorkspaceViewport } from "@/lib/managed-workspace";
+import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import { useAtomValue } from "jotai/react";
 import { activePortAtom } from "@/store/sessions";
@@ -18,13 +19,14 @@ import { Viewport } from "@/components/viewport";
 import { WorkspaceRemoteViewport } from "@/components/workspace-remote-viewport";
 import { WorkspaceSelectionPanel } from "@/components/workspace-selection-panel";
 import { ActivityFeed } from "@/components/activity-feed";
-import { ChatPanel } from "@/components/chat-panel";
 import { ConsolePanel } from "@/components/console-panel";
 import { StoragePanel } from "@/components/storage-panel";
 import { ExtensionsPanel } from "@/components/extensions-panel";
 import { NetworkPanel } from "@/components/network-panel";
 import { NativeTaskViewport } from "@/components/native-task-viewport";
+import { selectedRailTab } from "@/lib/native-rail";
 import { NativeWindowViewport } from "@/components/native-window-viewport";
+import { nativeWindowRows } from "@/lib/native-window-inventory";
 import { useNativeBrowserWindows } from "@/hooks/use-native-browser-windows";
 import { CompactNativeWorkspace } from "@/components/compact-native-workspace";
 import type { DashboardSection } from "@/components/app-shell";
@@ -37,21 +39,20 @@ import {
   installDashboardFetchFailureInstrumentation,
 } from "@/lib/failure-observation";
 import { WorkspaceAuthGate } from "@/components/workspace-auth-gate";
-import { fetchSharedRuntimeHealth } from "@/lib/dashboard-api";
+import { fetchSharedRuntimeHealth, fetchWorkspaceHandoffs } from "@/lib/dashboard-api";
 import { startCompletionDrivenDashboardPoll } from "@/lib/dashboard-read-coordinator";
 import { summarizeRuntimeAccess } from "@/lib/runtime-health-summary";
-import {
-  ServiceDetailInspector,
-  ServicePanel,
-  type ServiceInspectorActions,
-  type ServiceInspectorSelection,
-} from "@/components/service-panel";
+import type { ServiceInspectorActions, ServiceInspectorSelection } from "@/components/service-panel";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import {
   AlertTriangle,
   ShieldCheck,
 } from "lucide-react";
+
+const ChatPanel = dynamic(() => import("@/components/chat-panel").then(module => module.ChatPanel));
+const ServicePanel = dynamic(() => import("@/components/service-panel").then(module => module.ServicePanel));
+const ServiceDetailInspector = dynamic(() => import("@/components/service-panel").then(module => module.ServiceDetailInspector));
 
 const SECTION_PATHS: Record<DashboardSection, string> = {
   overview: "/",
@@ -557,21 +558,26 @@ function NativeBrowserWorkspace({ user, onLogout }: {
   const activePort = useAtomValue(activePortAtom);
   const inventory = selectedWorkspace.managedWorkspace;
   const native = useNativeBrowserWindows();
-  const managedPids = new Set(Object.values(inventory?.browsers ?? {})
-    .filter(browser => selectedWorkspace.presenceCurrent && browser.presence?.state === "live").map(browser => browser.pid));
-  const nativeWindows = native.windows.filter(window => window.key === native.selectedKey || window.pid === null || !managedPids.has(window.pid));
+  const nativeWindows = nativeWindowRows(native.windows, native.selectedKey, inventory, selectedWorkspace.presenceCurrent);
   const browserId = selectedWorkspace.context.selection.browserId;
   const tabId = selectedWorkspace.context.selection.tabId?.replace(/^target:/, "");
-  const viewport = managedWorkspaceViewport(inventory, browserId, tabId ?? null,
+  const tab = selectedRailTab(inventory, browserId, tabId ?? null);
+  const browser = tab ? inventory?.browsers[tab.browserId] : undefined;
+  // The pool lifecycle generation differs from the native viewing generation.
+  // Match the running browser on its assigned desktop; the native census
+  // preserves that window across partial reads and removes confirmed closures.
+  const knownWindow = browser?.desktop && native.windows.find(window =>
+    window.desktopId === browser.desktop?.desktop_id && window.pid === browser.pid);
+  const viewport = managedWorkspaceViewport(inventory, browserId, tab?.id ?? tabId ?? null,
     selectedWorkspace.projection.selected?.browser.id === browserId && selectedWorkspace.projection.selected.canView, selectedWorkspace.presenceCurrent);
   useStreamSync(activePort, Boolean(selectedWorkspace.context.node) && !viewport.useNativeViewport && !readWorkspaceViewportRoute());
-  return <CompactNativeWorkspace runtimeEnvironment={runtimeEnvironment} nodes={selectedWorkspace.nodes} tabs={selectedWorkspace.tabs}
-    handoffs={inventory?.handoffs ? Object.values(inventory.handoffs) : undefined}
+  return <CompactNativeWorkspace runtimeEnvironment={runtimeEnvironment} nodes={selectedWorkspace.railNodes} tabs={selectedWorkspace.tabs}
+    loadHandoffs={fetchWorkspaceHandoffs}
     selection={native.selectedKey ? { browserId: null, tabId: null } : selectedWorkspace.context.selection} userLabel={user.displayName || user.username}
     nativeWindows={nativeWindows} nativeSelection={native.selectedKey} nativeIssue={native.issue} onSelectNativeWindow={native.select}
     onLogout={onLogout} canEndLocalSession={user.authenticationSource !== "ingress"} onRefresh={async () => { await Promise.all([selectedWorkspace.refresh(), native.refresh(true)]); }} loading={selectedWorkspace.loading || native.loading} error={selectedWorkspace.error}
     diagnosticsHref={dashboardSectionUrl("service")}>
-    {native.selectedKey ? <NativeWindowViewport target={native.windows.find(window => window.key === native.selectedKey) ?? null} loading={native.loading} /> : viewport.useNativeViewport ? <NativeTaskViewport target={viewport.target} unverifiedTarget={viewport.unverifiedTarget} desktopUnavailable={viewport.desktopUnavailable} presenceUnavailable={viewport.presenceUnavailable} hasSelection={Boolean(tabId)} loading={selectedWorkspace.loading} onRefresh={selectedWorkspace.refresh} /> : <WorkspaceRemoteViewport fallback={<Viewport />} selectedWorkspaceContext={selectedWorkspace.context}
+    {native.selectedKey ? <NativeWindowViewport target={native.windows.find(window => window.key === native.selectedKey) ?? null} loading={native.loading} /> : knownWindow || viewport.useNativeViewport ? <NativeTaskViewport knownWindow={knownWindow} confirmedAbsentTarget={viewport.confirmedAbsentTarget} target={viewport.target} unverifiedTarget={viewport.unverifiedTarget} desktopUnavailable={viewport.desktopUnavailable} presenceUnavailable={viewport.presenceUnavailable} hasSelection={Boolean(tabId)} loading={selectedWorkspace.loading} onRefresh={selectedWorkspace.refresh} /> : <WorkspaceRemoteViewport fallback={<Viewport />} selectedWorkspaceContext={selectedWorkspace.context}
       projection={selectedWorkspace.projection} onRefresh={selectedWorkspace.refresh} onSelectStream={workspaceViewPreferences.write} />}
   </CompactNativeWorkspace>;
 }

@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 
-import { classifyValidationSelection, isAuthCompositionSurface, isViewerInputPresentationSurface } from '../lib/validation-selection.js';
+import { railRegressionChecks, classifyValidationSelection, isAuthCompositionSurface, isViewerInputPresentationSurface } from '../lib/validation-selection.js';
 
 const args = process.argv.slice(2);
 const baseArgIndex = args.findIndex((arg) => arg === '--base');
@@ -290,6 +290,10 @@ function selectRecommendations(files, base) {
     add('pnpm test:service-client', 'service client package, examples, or generated helpers changed');
   }
 
+  if (files.some(file => ['scripts/lib/development-runtime.js', 'scripts/test-development-runtime.js'].includes(file))) {
+    add('pnpm test:development-runtime', 'development service installation or its fixture changed');
+  }
+
   if (files.some(isRepositoryToolingSurface)) {
     add('pnpm test:repository-tooling', 'candidate, worktree closeout or local validation tooling changed');
   }
@@ -303,6 +307,11 @@ function selectRecommendations(files, base) {
 
   if (files.some((file) => file.startsWith('docs/src/app/') || file.startsWith('docs/src/components/') || file === 'docs/package.json')) {
     add('pnpm --dir docs build', 'docs site changed');
+  }
+
+  for (const file of files) {
+    const check = railRegressionChecks.get(file);
+    if (check) add('pnpm ' + check, 'native rail or viewer regression fixture changed');
   }
 
   // Keep the real hook/cache seam selected even for test- or fixture-only changes.
@@ -391,6 +400,16 @@ function selectRecommendations(files, base) {
       add('pnpm test:compact-native-workspace', 'compact dashboard workspace fixture changed');
     }
     add('pnpm build:dashboard', 'dashboard package or dashboard UI changed');
+    if (files.some(file => [
+      'packages/dashboard/src/app/page.tsx',
+      'packages/dashboard/src/components/known-desktop-viewport.tsx',
+      'packages/dashboard/src/components/native-task-viewport.tsx',
+      'packages/dashboard/src/components/native-desktop-frame.tsx',
+      'packages/dashboard/src/lib/native-task-focus.ts',
+      'packages/dashboard/scripts/test-known-desktop.mjs',
+    ].includes(file))) {
+      add('pnpm test:known-desktop', 'measure selection and first image with pending inventory and focus');
+    }
     if (files.some(file => [
       'packages/dashboard/scripts/install-bootstrap-recovery.mjs',
       'packages/dashboard/scripts/test-bootstrap-recovery.mjs',

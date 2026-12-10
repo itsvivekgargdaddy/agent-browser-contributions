@@ -106,6 +106,16 @@ pub(crate) struct BrowserSessionSqliteStore {
 }
 
 impl BrowserSessionSqliteStore {
+    /// On this connection, data_version tracks peer commits and total_changes
+    /// tracks local writes. An unavailable revision requires a full read.
+    pub(super) fn connection_revision(&self) -> Option<(i64, u64)> {
+        let peers = self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .ok()?;
+        Some((peers, self.connection.total_changes()))
+    }
+
     #[cfg(test)]
     pub(super) fn launch_custody_fixture(
         connection: Connection,
@@ -421,6 +431,29 @@ impl BrowserSessionSqliteStore {
         holds
     }
 
+    pub(super) fn idle_inventory_scope(
+        &self,
+        browser: &agent_browser_service_model::ManagedBrowserInstance,
+    ) -> Result<agent_browser_service_model::BrowserIdleRetirementScope, String> {
+        let state = self.load_mode_state()?;
+        let original = state
+            .browsers
+            .get(&browser.id)
+            .filter(|original| {
+                original.pid == browser.pid
+                    && original.profile_id == browser.profile_id
+                    && original.cdp_endpoint == browser.cdp_endpoint
+                    && original.desktop == browser.desktop
+            })
+            .ok_or("browser_session_idle_original_identity_conflict")?;
+        let process_identity = self.original_browser_identity(&state, original);
+        Ok(agent_browser_service_model::BrowserIdleRetirementScope {
+            browser: browser.clone(),
+            process_identity,
+            tabs: Vec::new(),
+        })
+    }
+
     pub(crate) fn original_browser_identity(
         &self,
         state: &BrowserSessionState,
@@ -459,14 +492,14 @@ impl BrowserSessionSqliteStore {
         primary.or_else(|| adopted.map(|identity| identity.process.clone()))
     }
 
-    fn inspect_mode(
+    fn observed_mode(
         &self,
         state: &BrowserSessionState,
         browser: &agent_browser_service_model::ManagedBrowserInstance,
     ) -> serde_json::Value {
         let attached = state.app_browser_attachments.get(&browser.id);
         let original = self.original_browser_identity(state, browser);
-        let mut result = mode_inspection::inspect(
+        mode_inspection::inspect(
             browser,
             original.as_ref(),
             if attached.is_some() {
@@ -475,7 +508,15 @@ impl BrowserSessionSqliteStore {
                 "managed"
             },
             crate::process_identity::observe_process,
-        );
+        )
+    }
+
+    fn inspect_mode(
+        &self,
+        state: &BrowserSessionState,
+        browser: &agent_browser_service_model::ManagedBrowserInstance,
+    ) -> serde_json::Value {
+        let mut result = self.observed_mode(state, browser);
         if self
             .load_mode_state()
             .ok()
@@ -494,7 +535,7 @@ impl BrowserSessionSqliteStore {
         let Some((store, state)) = Self::default_sqlite_path()
             .ok()
             .and_then(|path| Self::open_read_only(&path).ok())
-            .and_then(|store| store.load_session_state().ok().map(|state| (store, state)))
+            .and_then(|store| store.load_mode_state().ok().map(|state| (store, state)))
         else {
             return;
         };
@@ -525,24 +566,34 @@ impl BrowserSessionSqliteStore {
 
     /// Native rail projection reads one owner snapshot, without launch admission,
     /// integrity scans, backup hashing, migrations or Service State reconciliation.
-    pub(crate) async fn default_observed_workspace_status() -> Result<serde_json::Value, String> {
-        let (state, catalog) = match fs::symlink_metadata(Self::default_sqlite_path()?) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+    pub(crate) async fn default_observed_workspace_status(
+        rail_only: bool,
+    ) -> Result<serde_json::Value, String> {
+        let path = Self::default_sqlite_path()?;
+        let store = match fs::symlink_metadata(&path) {
+            Ok(_) => Some(Self::open_read_only(&path)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err("browser_workspace_inventory_unavailable".into()),
+        };
+        let (state, catalog) = match &store {
+            Some(store) if rail_only => store.load_rail_snapshot()?,
+            Some(store) => store.load_workspace_snapshot()?,
+            None => (
                 BrowserSessionState::default(),
                 BrowserProfileCatalog::default(),
             ),
-            Err(_) => return Err("browser_workspace_inventory_unavailable".into()),
-            Ok(_) => {
-                Self::open_read_only(&Self::default_sqlite_path()?)?.load_workspace_snapshot()?
-            }
         };
         let mut status = serde_json::json!({
             "schemaVersion": "agent-browser.runtime-operational-status.v1",
             "state": "available",
             "workspace": workspace_projection(&state, &catalog)?,
         });
-        workspace_observation::enrich(state, &mut status).await;
-        Self::enrich_modes(&mut status);
+        if rail_only {
+            workspace_observation::enrich_rail(state, &mut status);
+        } else {
+            workspace_observation::enrich(state, &mut status).await;
+            Self::enrich_modes(&mut status);
+        }
         Ok(status)
     }
 
@@ -777,6 +828,26 @@ impl BrowserSessionSqliteStore {
             SESSION_STATE_DOCUMENT,
             BROWSER_SESSION_STATE_SCHEMA_V1,
         )
+    }
+
+    pub(crate) fn default_has_focus_browser(browser_id: &str) -> Result<bool, String> {
+        let path = Self::default_sqlite_path()?;
+        let store = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default_sqlite()?,
+            _ => Self::open_read_only(&path)?,
+        };
+        store.has_focus_browser(browser_id)
+    }
+
+    pub(crate) fn has_focus_browser(&self, browser_id: &str) -> Result<bool, String> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM selection_live AS s, json_each(s.json,'$.browsers') AS b
+                 WHERE s.kind=?1 AND s.schema_version=?2 AND b.key=?3)",
+                params![SESSION_STATE_DOCUMENT, BROWSER_SESSION_STATE_SCHEMA_V1, browser_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("browser_focus_owner_lookup_failed:{error}"))
     }
 
     /// The signed operator command joins only live ownership records. Keep historical
@@ -1072,6 +1143,25 @@ impl BrowserSessionSqliteStore {
             .commit()
             .map_err(|error| format!("browser_session_mutation_commit_failed:{error}"))?;
         Ok(result)
+    }
+
+    /// The rail reads the transactionally maintained live index. Retained handoffs
+    /// and navigation history are available to the separate full workspace read.
+    fn load_rail_snapshot(&self) -> Result<(BrowserSessionState, BrowserProfileCatalog), String> {
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|_| "browser_workspace_snapshot_failed")?;
+        let state = self.load_mode_state()?;
+        let catalog = load_document(
+            &transaction,
+            PROFILE_CATALOG_DOCUMENT,
+            BROWSER_PROFILE_CATALOG_SCHEMA_V1,
+        )?;
+        transaction
+            .commit()
+            .map_err(|_| "browser_workspace_snapshot_failed")?;
+        Ok((state, catalog))
     }
 
     /// One read transaction prevents profile promotion from splitting display state.
@@ -2318,6 +2408,79 @@ mod tests {
     }
 
     #[test]
+    fn cold_focus_routing_uses_only_the_addressed_live_browser() {
+        let directory = TempDirectory::new("cold-focus-routing");
+        let connection = Connection::open(directory.0.join("runtime.sqlite3")).unwrap();
+        initialize_runtime_schema(&connection).unwrap();
+        selection_index::ensure(&connection).unwrap();
+        let store = BrowserSessionSqliteStore { connection };
+        let mut state = BrowserSessionState::default();
+        let id = "browser:fixture";
+        state.browsers.insert(
+            id.into(),
+            ManagedBrowserInstance {
+                id: id.into(),
+                profile_id: "fixture".into(),
+                pid: 42,
+                cdp_endpoint: String::new(),
+                desktop: None,
+                active_session_ids: Vec::new(),
+            },
+        );
+        store.save_session_state(&state).unwrap();
+        // An unrelated historical record must never be decoded to route a click.
+        store.connection.execute("UPDATE state_documents SET json=json_set(json,'$.taskOperations',42) WHERE kind=?1", [SESSION_STATE_DOCUMENT]).unwrap();
+        assert!(store.has_focus_browser(id).unwrap());
+        assert!(!store.has_focus_browser("legacy:absent").unwrap());
+    }
+
+    #[test]
+    fn idle_inventory_reads_live_identity_without_decoding_unrelated_task_history() {
+        let directory = TempDirectory::new("idle-inventory-live-identity");
+        let database = directory.0.join("runtime.sqlite3");
+        let connection = Connection::open(&database).unwrap();
+        initialize_runtime_schema(&connection).unwrap();
+        selection_index::ensure(&connection).unwrap();
+        let store = BrowserSessionSqliteStore { connection };
+        let browser = ManagedBrowserInstance {
+            id: "browser:fixture".into(),
+            profile_id: "fixture".into(),
+            pid: 42,
+            cdp_endpoint: String::new(),
+            desktop: None,
+            active_session_ids: vec![],
+        };
+        let mut state = BrowserSessionState::default();
+        state.browsers.insert(browser.id.clone(), browser.clone());
+        let process = agent_browser_service_model::RecordedProcessIdentity {
+            pid: browser.pid,
+            start_token: "original-process".into(),
+            executable_path: None,
+            browser_family: None,
+        };
+        state.shared_browser_ids.insert(browser.id.clone());
+        state.adopted_browser_process_identities.insert(
+            browser.id.clone(),
+            agent_browser_service_model::BrowserAdoptedProcessIdentity {
+                profile_id: browser.profile_id.clone(),
+                cdp_endpoint: browser.cdp_endpoint.clone(),
+                process: process.clone(),
+            },
+        );
+        store.save_session_state(&state).unwrap();
+        store.connection.execute("UPDATE state_documents SET json=json_set(json,'$.taskOperations',42) WHERE kind=?1", [SESSION_STATE_DOCUMENT]).unwrap();
+        let reader = BrowserSessionSqliteStore::open_read_only(&database).unwrap();
+        let scope = reader.idle_inventory_scope(&browser).unwrap();
+        assert_eq!(scope.browser, browser);
+        assert_eq!(scope.process_identity, Some(process));
+        let mut replacement = browser;
+        replacement.pid += 1;
+        assert!(
+            matches!(reader.idle_inventory_scope(&replacement), Err(code) if code == "browser_session_idle_original_identity_conflict")
+        );
+    }
+
+    #[test]
     fn headless_original_identity_survives_restart_without_accepting_replacement_or_native_custody()
     {
         let directory = TempDirectory::new("headless-original-identity");
@@ -2604,6 +2767,44 @@ mod tests {
         assert!(result
             .unwrap_err()
             .starts_with("browser_task_changed_during_observation"));
+    }
+
+    #[test]
+    fn rail_snapshot_skips_retained_history_and_keeps_sessionless_tabs() {
+        let directory = TempDirectory::new("rail-index");
+        let store = BrowserSessionSqliteStore::open_or_migrate(
+            &directory.0,
+            &directory.0.join("legacy.json"),
+        )
+        .unwrap()
+        .0;
+        let mut state = BrowserSessionState::default();
+        state.tabs.insert(
+            "live".into(),
+            ManagedBrowserTab {
+                id: "live".into(),
+                target_id: "target".into(),
+                browser_id: "browser".into(),
+                session_id: "pending-session".into(),
+                created_at_ms: 1,
+                last_activity_at_ms: 1,
+            },
+        );
+        store.save_session_state(&state).unwrap();
+        // A historical document error exercises the same caller-visible boundary
+        // as a large archive: the rail must never deserialize that collection.
+        store.connection.execute("UPDATE state_documents SET json=json_set(json,'$.navigationHistory','history-canary')
+            WHERE kind='browser_session_state'", []).unwrap();
+        let reads = session_snapshot_read_count();
+        let (compact, catalog) = store.load_rail_snapshot().unwrap();
+        let projection = workspace_projection(&compact, &catalog).unwrap();
+        assert_eq!(projection["tabs"]["live"]["targetId"], "target");
+        assert_eq!(projection["sessions"], serde_json::json!({}));
+        assert_eq!(session_snapshot_read_count(), reads);
+        assert!(
+            store.load_workspace_snapshot().is_err(),
+            "the separate historical read must exercise the canary"
+        );
     }
 
     #[test]
@@ -3149,9 +3350,21 @@ mod tests {
         current
             .profile_executables
             .insert("peer".into(), "/synthetic/peer".into());
+        let before_write = store.connection_revision().unwrap();
         store.save_session_state(&current).unwrap();
+        let after_write = store.connection_revision().unwrap();
+        assert_ne!(
+            before_write, after_write,
+            "local publications invalidate a reaper read"
+        );
+        assert_eq!(Some(after_write), store.connection_revision());
         peer.compare_and_save_session_state(&initial, &stale)
             .unwrap();
+        assert_ne!(
+            Some(after_write),
+            store.connection_revision(),
+            "peer publications invalidate a reaper read"
+        );
         let merged = store.load_session_state().unwrap();
         assert_eq!(merged.next_session_sequence, 99);
         assert_eq!(merged.profile_executables, current.profile_executables);

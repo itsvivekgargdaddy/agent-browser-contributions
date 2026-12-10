@@ -21,6 +21,7 @@ if __name__ == '__main__':
     benchmark = DashboardSelections({'assignment': {'desktopId': desktop}}, None)
 
     def select(command):
+        command["params"]["focusTiming"] = True
         request = Request('http://127.0.0.1:55447/api/service/request',
                           data=json.dumps(command).encode(), headers={
                               'Content-Type': 'application/json', 'Cookie': fixture['cookie']})
@@ -31,7 +32,22 @@ if __name__ == '__main__':
             failure = json.load(error)
             raise AssertionError((error.code, failure.get('code'), failure.get('error'))) from error
         assert result.get('success'), result.get('error')
-        return result['data']
+        data = result['data']
+        for field in ('dashboardStagesMs', 'dashboardSignerStagesMs'):
+            if field in result:
+                data[field] = result[field]
+        return data
+
+    if sys.argv[1:] == ['--connected']:
+        for task in fixture['tasks']:
+            select(dict(action='view_focus', browserId=task['browserId'],
+                        sessionName=state['sessions'][task['taskId']]['name'],
+                        serviceName='agent-browser-dashboard', agentName='operator',
+                        taskName='Focus selected desktop tab',
+                        params=dict(targetId=state['tabs'][task['tabId']]['targetId'],
+                                    displayAllocationId=desktop, maximize=True,
+                                    operatorFocus=True, existingDesktopSelection=True)))
+        sys.exit(0)
 
     # The paired provider pins this helper to its supported StableTime client.
     helper = Path(os.environ['AGENT_BROWSER_SMOKE_TIME_OBSERVER']).resolve(strict=True)
